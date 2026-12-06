@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Tensor { float tensor[]; };
+layout(push_constant) uniform Operation { uint mode; };
+shared float tile_a[8][8];
+shared float tile_b[8][8];
+
+const uint A=0, B=256, ADD=512, MUL=768, MAT=1024;
+const uint PARAM=1280, X=1289, Y=1305, PRED=1313, GRAD=1321, SUM=1393, UPDATED=1402;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (mode == 0) {
+        tensor[ADD+i] = tensor[A+i] + tensor[B+i];
+        tensor[MUL+i] = tensor[A+i] * tensor[B+i];
+    } else if (mode == 1) {
+        uint lr = gl_LocalInvocationIndex / 8, lc = gl_LocalInvocationIndex % 8;
+        uint row = (gl_WorkGroupID.x / 2) * 8 + lr;
+        uint col = (gl_WorkGroupID.x % 2) * 8 + lc;
+        float result = 0.0;
+        for (uint start = 0; start < 16; start += 8) {
+            tile_a[lr][lc] = tensor[A + row * 16 + start + lc];
+            tile_b[lr][lc] = tensor[B + (start + lr) * 16 + col];
+            barrier();
+            for (uint k = 0; k < 8; ++k) result += tile_a[lr][k] * tile_b[k][lc];
+            barrier();
+        }
+        tensor[MAT + row * 16 + col] = result;
+    } else if (mode == 2 && i < 8) {
+        vec2 x = vec2(tensor[X+2*i], tensor[X+2*i+1]);
+        vec2 z = vec2(dot(x, vec2(tensor[PARAM],tensor[PARAM+1])) + tensor[PARAM+4],
+                      dot(x, vec2(tensor[PARAM+2],tensor[PARAM+3])) + tensor[PARAM+5]);
+        vec2 h = max(z, vec2(0.0));
+        float prediction = dot(h, vec2(tensor[PARAM+6],tensor[PARAM+7])) + tensor[PARAM+8];
+        float delta = prediction - tensor[Y+i];
+        vec2 dz = delta * vec2(tensor[PARAM+6],tensor[PARAM+7]) * step(vec2(0.0), z);
+        tensor[PRED+i] = prediction;
+        uint g = GRAD+9*i;
+        tensor[g]=dz.x*x.x; tensor[g+1]=dz.x*x.y;
+        tensor[g+2]=dz.y*x.x; tensor[g+3]=dz.y*x.y;
+        tensor[g+4]=dz.x; tensor[g+5]=dz.y;
+        tensor[g+6]=delta*h.x; tensor[g+7]=delta*h.y;
+        tensor[g+8]=delta;
+    } else if (mode == 3 && i < 9) {
+        float gradient = 0.0;
+        for (uint sample_id = 0; sample_id < 8; ++sample_id) gradient += tensor[GRAD+9*sample_id+i];
+        tensor[SUM+i] = gradient / 8.0;
+        tensor[UPDATED+i] = tensor[PARAM+i] - 0.1 * tensor[SUM+i];
+    }
+}

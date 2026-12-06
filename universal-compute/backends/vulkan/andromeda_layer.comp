@@ -1,0 +1,146 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Tensor { float tensor[]; };
+layout(push_constant) uniform Operation { uint mode; };
+
+// Two positions, with the checkpoint's 15 query heads and five KV heads.
+const uint T=2, H=960, K=320, F=2560, D=64;
+const uint WQ=0, WK=WQ+H*H, WV=WK+K*H, WO=WV+K*H;
+const uint WG=WO+H*H, WU=WG+F*H, WD=WU+F*H;
+const uint R1=WD+H*F, R2=R1+H;
+const uint X=R2+H, N=X+T*H, Q=N+T*H, KEY=Q+T*H, V=KEY+T*K;
+const uint A=V+T*K, Z=A+T*H, M=Z+T*H, FF=M+T*H, Y=FF+T*F;
+
+float project(uint weights, uint vector, uint row, uint width) {
+    float result=0.0;
+    for (uint j=0; j<width; ++j)
+        result=fma(tensor[weights+row*width+j],tensor[vector+j],result);
+    return result;
+}
+
+float rotated(uint offset, uint channel, uint position) {
+    uint pair=channel%32;
+    float angle=float(position)*pow(100000.0,-float(pair)/32.0);
+    float a=tensor[offset+pair], b=tensor[offset+pair+32];
+    return channel<32 ? a*cos(angle)-b*sin(angle) : b*cos(angle)+a*sin(angle);
+}
+
+float score(uint position, uint earlier, uint head) {
+    uint q=Q+position*H+head*D, k=KEY+earlier*K+(head/3)*D;
+    float result=0.0;
+    for (uint j=0; j<D; ++j)
+        result=fma(rotated(q,j,position),rotated(k,j,earlier),result);
+    return result*0.125;
+}
+
+const uint UPSTREAM=Y+T*H+2, DFF=UPSTREAM+T*H, DG=DFF+T*F, DU=DG+T*F;
+const uint DM=DU+T*F, DZ=DM+T*H;
+const uint RANK=4, LA=DZ+T*H, LB=LA+RANK*F, LATENT=LB+H*RANK;
+const uint GA=LATENT+T*RANK, GB=GA+RANK*F, NEW_A=GB+H*RANK, NEW_B=NEW_A+RANK*F;
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (mode==0 || mode==5) {
+        uint src=mode==0 ? X : Z;
+        if (i<2) {
+            float squares=0.0;
+            for (uint j=0; j<H; ++j) {
+                float x=tensor[src+i*H+j];
+                squares=fma(x,x,squares);
+            }
+            tensor[Y+T*H+i]=inversesqrt(squares/float(H)+0.00001);
+        }
+    } else if (mode==1 || mode==6) {
+        uint src=mode==1 ? X : Z, dst=mode==1 ? N : M, weights=mode==1 ? R1 : R2;
+        // Save scales in dedicated slots so this dispatch can write all channels.
+        if (i<T*H) {
+            uint row=i/H, col=i%H;
+            tensor[dst+i]=tensor[src+i]*tensor[weights+col]*tensor[Y+T*H+row];
+        }
+    } else if (mode==2) {
+        if (i<T*H) tensor[Q+i]=project(WQ,N+(i/H)*H,i%H,H);
+        if (i<T*K) {
+            tensor[KEY+i]=project(WK,N+(i/K)*H,i%K,H);
+            tensor[V+i]=project(WV,N+(i/K)*H,i%K,H);
+        }
+    } else if (mode==3) {
+        if (i<T*H) {
+            uint row=i/H, col=i%H, head=col/D;
+            uint v=(head/3)*D+col%D;
+            float a=tensor[V+v];
+            if (row==1) {
+                float prob=1.0/(1.0+exp(score(1,1,head)-score(1,0,head)));
+                a=mix(tensor[V+K+v],a,prob);
+            }
+            tensor[A+i]=a;
+        }
+    } else if (mode==4) {
+        if (i<T*H) tensor[Z+i]=tensor[X+i]+project(WO,A+(i/H)*H,i%H,H);
+    } else if (mode==7) {
+        if (i<T*F) {
+            uint row=i/F, col=i%F;
+            float gate=project(WG,M+row*H,col,H);
+            tensor[FF+i]=gate/(1.0+exp(-gate))*project(WU,M+row*H,col,H);
+        }
+    } else if (mode==8 && i<T*H) {
+        tensor[Y+i]=tensor[Z+i]+project(WD,FF+(i/H)*F,i%H,F);
+    } else if (mode==9 && i<T*F) {
+        uint row=i/F, col=i%F;
+        float gradient=0.0;
+        for (uint h=0; h<H; ++h)
+            gradient=fma(tensor[WD+h*F+col],tensor[UPSTREAM+row*H+h],gradient);
+        tensor[DFF+i]=gradient;
+    } else if (mode==10 && i<T*F) {
+        uint row=i/F, col=i%F;
+        float gate=project(WG,M+row*H,col,H), up=project(WU,M+row*H,col,H);
+        float sigmoid=1.0/(1.0+exp(-gate));
+        tensor[DG+i]=tensor[DFF+i]*up*sigmoid*(1.0+gate*(1.0-sigmoid));
+        tensor[DU+i]=tensor[DFF+i]*gate*sigmoid;
+    } else if (mode==11 && i<T*H) {
+        uint row=i/H, col=i%H;
+        float gradient=0.0;
+        for (uint j=0; j<F; ++j) {
+            gradient=fma(tensor[WG+j*H+col],tensor[DG+row*F+j],gradient);
+            gradient=fma(tensor[WU+j*H+col],tensor[DU+row*F+j],gradient);
+        }
+        tensor[DM+i]=gradient;
+    } else if (mode==12 && i<T*H) {
+        uint row=i/H, col=i%H;
+        float scale=tensor[Y+T*H+row];
+        float weighted_dot=0.0;
+        for (uint j=0; j<H; ++j)
+            weighted_dot=fma(tensor[DM+row*H+j]*tensor[R2+j],tensor[Z+row*H+j],weighted_dot);
+        tensor[DZ+i]=tensor[UPSTREAM+i]+scale*(tensor[DM+i]*tensor[R2+col]-
+            tensor[Z+i]*scale*scale*weighted_dot/float(H));
+    } else if (mode==13 && i<T*RANK) {
+        tensor[LATENT+i]=project(LA,FF+(i/RANK)*F,i%RANK,F);
+    } else if (mode==14) {
+        if (i<RANK*F) {
+            uint rank=i/F, feature=i%F;
+            float gradient=0.0;
+            for (uint t=0; t<T; ++t) {
+                float upstream=0.0;
+                for (uint h=0; h<H; ++h)
+                    upstream=fma(tensor[UPSTREAM+t*H+h],tensor[LB+h*RANK+rank],upstream);
+                gradient=fma(upstream,tensor[FF+t*F+feature],gradient);
+            }
+            tensor[GA+i]=gradient;
+        }
+        if (i<H*RANK) {
+            float gradient=0.0;
+            for (uint t=0; t<T; ++t)
+                gradient=fma(tensor[UPSTREAM+t*H+i/RANK],tensor[LATENT+t*RANK+i%RANK],gradient);
+            tensor[GB+i]=gradient;
+        }
+    } else if (mode==15) {
+        // First AdamW step from zero moments, after bias correction.
+        if (i<RANK*F) {
+            float g=tensor[GA+i];
+            tensor[NEW_A+i]=tensor[LA+i]*(1.0-0.00001)-0.001*g/(abs(g)+1e-8);
+        }
+        if (i<H*RANK) {
+            float g=tensor[GB+i];
+            tensor[NEW_B+i]=tensor[LB+i]*(1.0-0.00001)-0.001*g/(abs(g)+1e-8);
+        }
+    }
+}

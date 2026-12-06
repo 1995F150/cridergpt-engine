@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Tensor { float tensor[]; };
+layout(push_constant) uniform Operation { uint mode; };
+
+// The diagnostic host supplies deterministic input values in slots 0..255.
+// Q, K, V and upstream gradient each contain 8 tokens by 8 features.
+const uint T=8, D=8, Q=0, K=64, V=128, DY=192;
+const uint P=256, Y=320, DS=384, DQ=448, DK=512, DV=576;
+shared float logits[64];
+const float scale=0.3535533905932738;
+
+float logit(uint row, uint col) {
+    float value=0.0;
+    for (uint j=0; j<D; ++j)
+        value+=tensor[Q+row*D+j]*tensor[K+col*D+j];
+    return value*scale;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (gl_WorkGroupID.x!=0) return;
+    uint row=i/D, col=i%D;
+    if (mode==0) {
+        logits[i]=col<=row ? logit(row,col) : 0.0;
+        barrier();
+        float probability=0.0;
+        if (col<=row) {
+            float peak=logits[row*T];
+            for (uint s=1; s<=row; ++s) peak=max(peak,logits[row*T+s]);
+            float total=0.0;
+            for (uint s=0; s<=row; ++s) total+=exp(logits[row*T+s]-peak);
+            probability=exp(logits[i]-peak)/total;
+        }
+        tensor[P+i]=probability;
+    } else if (mode==1) {
+        float value=0.0;
+        for (uint s=0; s<=row; ++s)
+            value+=tensor[P+row*T+s]*tensor[V+s*D+col];
+        tensor[Y+i]=value;
+    } else if (mode==2) {
+        float gradient=0.0;
+        if (col<=row) {
+            for (uint j=0; j<D; ++j)
+                gradient+=tensor[DY+row*D+j]*(tensor[V+col*D+j]-tensor[Y+row*D+j]);
+            gradient*=tensor[P+i];
+        }
+        tensor[DS+i]=gradient;
+    } else {
+        float dq=0.0, dk=0.0, dv=0.0;
+        for (uint s=0; s<=row; ++s)
+            dq+=tensor[DS+row*T+s]*tensor[K+s*D+col];
+        for (uint s=row; s<T; ++s) {
+            dk+=tensor[DS+s*T+row]*tensor[Q+s*D+col];
+            dv+=tensor[P+s*T+row]*tensor[DY+s*D+col];
+        }
+        tensor[DQ+i]=dq*scale;
+        tensor[DK+i]=dk*scale;
+        tensor[DV+i]=dv;
+    }
+}

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Owner-operated CLI for the isolated CriderGPT continuity pilot."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+
+from continuity import agent
+from continuity.controller import Controller
+from continuity.protocol import identity_key, read_message
+
+
+def main():
+    os.umask(0o077)
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--state",type=Path,default=Path.home()/".local/state/crider-continuity")
+    cli.add_argument("--lease-seconds",type=int,choices=range(3,61),default=15)
+    cli.add_argument("--heartbeat-age",type=int,choices=range(3,121),default=60)
+    commands=cli.add_subparsers(dest="action",required=True)
+    key=commands.add_parser("keygen")
+    key.add_argument("directory",type=Path)
+    enroll=commands.add_parser("enroll")
+    enroll.add_argument("device")
+    enroll.add_argument("public_key",type=Path)
+    enroll.add_argument("--priority",type=int,default=0)
+    heartbeat=commands.add_parser("heartbeat")
+    heartbeat.add_argument("device")
+    heartbeat.add_argument("key",type=Path)
+    heartbeat.add_argument("sequence",type=int)
+    heartbeat.add_argument("--maintenance",action="store_true")
+    run=commands.add_parser("run")
+    run.add_argument("device")
+    run.add_argument("key",type=Path)
+    run.add_argument("sequence",type=int)
+    run.add_argument("lease",type=Path)
+    run.add_argument("--steps",type=int)
+    run.add_argument("--trusted-controller",type=Path)
+    run.add_argument("--restore",type=Path)
+    run.add_argument("--trusted-source",type=Path)
+    for command,field in (("revoke","device"),("register-job","job"),("assign","job"),("restore","job")):
+        parser=commands.add_parser(command)
+        parser.add_argument(field)
+        if command=="assign":
+            parser.add_argument("--exclude")
+            parser.add_argument("--signing-key",type=Path)
+            parser.add_argument("--steps",type=int)
+    accept=commands.add_parser("accept")
+    accept.add_argument("envelope",type=Path)
+    backup=commands.add_parser("backup")
+    backup.add_argument("target",type=Path)
+    commands.add_parser("status")
+    args=cli.parse_args()
+    try:
+        if args.action=="keygen":
+            identity_key(args.directory)
+            result={"public_key":str(args.directory/"device.pub.pem")}
+        elif args.action=="heartbeat":
+            result=agent.heartbeat(args.key,args.device,args.sequence,healthy=not args.maintenance)
+        elif args.action=="run":
+            lease=read_message(args.lease)
+            restore=read_message(args.restore) if args.restore else None
+            trusted_source=args.trusted_source.read_bytes() if args.trusted_source else None
+            if args.trusted_controller:
+                if args.steps is not None:
+                    raise ValueError("Step count comes from the signed assignment")
+                result=agent.run_signed(args.key,args.device,args.sequence,lease,
+                                        args.trusted_controller.read_bytes(),restore,trusted_source)
+            else:
+                if args.steps is None:
+                    raise ValueError("An unsigned local fixture requires --steps")
+                result=agent.run(args.key,args.device,args.sequence,lease,args.steps,restore,trusted_source)
+        else:
+            ctl=Controller(args.state,lease_seconds=args.lease_seconds,heartbeat_age=args.heartbeat_age)
+            if args.action=="enroll":
+                ctl.enroll(args.device,args.public_key.read_bytes(),args.priority)
+                result={"enrolled":args.device}
+            elif args.action=="revoke":
+                ctl.revoke(args.device)
+                result={"revoked":args.device}
+            elif args.action=="register-job":
+                ctl.register_job(args.job)
+                result={"registered":args.job}
+            elif args.action=="assign":
+                result=ctl.assign(args.job,args.exclude,signing_key=args.signing_key,steps=args.steps)
+            elif args.action=="restore":
+                result=ctl.restore_bundle(args.job)
+            elif args.action=="accept":
+                result=ctl.accept(read_message(args.envelope))
+            elif args.action=="backup":
+                result=ctl.backup(args.target)
+            else:
+                result=ctl.status()
+        print(json.dumps(result,indent=2,allow_nan=False))
+        return 0
+    except (KeyError,TypeError,ValueError,OSError,sqlite3.Error,subprocess.SubprocessError) as error:
+        print(json.dumps({"error":str(error)}))
+        return 1
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

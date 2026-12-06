@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Tensor { float tensor[]; };
+layout(push_constant) uniform Operation { uint mode; };
+
+// A dual scalar stores (value, exact directional derivative).
+vec2 mul(vec2 a, vec2 b) { return vec2(a.x*b.x, a.y*b.x+a.x*b.y); }
+vec2 divd(vec2 a, vec2 b) { return vec2(a.x/b.x, (a.y-a.x/b.x*b.y)/b.x); }
+vec2 expd(vec2 a) { float e=exp(a.x); return vec2(e,e*a.y); }
+vec2 silu(vec2 a) { return divd(a, vec2(1,0)+expd(-a)); }
+
+void rms(in vec2 x[4], out vec2 y[4]) {
+    for (int t=0; t<4; t+=2) {
+        vec2 ms=(mul(x[t],x[t])+mul(x[t+1],x[t+1]))*0.5+vec2(0.00001,0);
+        float r=inversesqrt(ms.x);
+        vec2 scale=vec2(r,-0.5*r*r*r*ms.y);
+        y[t]=mul(x[t],scale);
+        y[t+1]=mul(x[t+1],scale);
+    }
+}
+
+void project(in vec2 x[4], in vec2 w[28], int offset, out vec2 y[4]) {
+    for (int t=0; t<4; t+=2)
+        for (int j=0; j<2; ++j)
+            y[t+j]=mul(x[t],w[offset+j])+mul(x[t+1],w[offset+2+j]);
+}
+
+vec2 dotToken(in vec2 q[4], in vec2 k[4], int t, int s) {
+    return (mul(q[t],k[s])+mul(q[t+1],k[s+1]))*inversesqrt(2.0);
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    // The existing host issues four dispatches. Use one per optimizer step.
+    if (i>=28) return;
+    uint inputOffset=mode*128;
+    uint outputOffset=inputOffset+128;
+    vec2 w[28];
+    for (uint j=0; j<28; ++j)
+        w[j]=vec2(mode==0 ? float(int(j*7%23)-11)/13.0 : tensor[inputOffset+j],
+                  j==i ? 1.0 : 0.0);
+    vec2 x[4]=vec2[4](vec2(0.25,0),vec2(-0.5,0),vec2(0.625,0),vec2(0.125,0));
+    vec2 n[4], q[4], k[4], v[4], a[4], o[4], gate[4], up[4];
+    rms(x,n);
+    project(n,w,0,q);
+    project(n,w,4,k);
+    project(n,w,8,v);
+    vec2 score0=dotToken(q,k,2,0), score1=dotToken(q,k,2,2);
+    float maxScore=max(score0.x,score1.x);
+    vec2 e0=expd(score0-vec2(maxScore,0)), e1=expd(score1-vec2(maxScore,0));
+    vec2 prob=divd(e0,e0+e1);
+    for (int j=0; j<2; ++j) {
+        a[j]=v[j];
+        a[2+j]=mul(prob,v[j])+mul(vec2(1,0)-prob,v[2+j]);
+    }
+    project(a,w,12,o);
+    for (int j=0; j<4; ++j) x[j]+=o[j];
+    rms(x,n);
+    project(n,w,16,gate);
+    project(n,w,20,up);
+    for (int j=0; j<4; ++j) n[j]=mul(silu(gate[j]),up[j]);
+    project(n,w,24,o);
+    vec2 loss=vec2(0);
+    const float target[4]=float[4](0.1,-0.1,0.2,0.3);
+    for (int j=0; j<4; ++j) {
+        vec2 result=x[j]+o[j], error=result-vec2(target[j],0);
+        loss+=mul(error,error)/4.0;
+        if (i==0) tensor[outputOffset+85+j]=result.x;
+    }
+    float g=loss.y;
+    float m=0.9*(mode==0 ? 0.0 : tensor[inputOffset+28+i])+0.1*g;
+    float s=0.999*(mode==0 ? 0.0 : tensor[inputOffset+56+i])+0.001*g*g;
+    float stepNumber=float(mode+1);
+    tensor[outputOffset+i]=w[i].x-0.001*(m/(1.0-pow(0.9,stepNumber)))/
+        (sqrt(s/(1.0-pow(0.999,stepNumber)))+1e-8)-0.001*0.01*w[i].x;
+    tensor[outputOffset+28+i]=m;
+    tensor[outputOffset+56+i]=s;
+    tensor[outputOffset+89+i]=g;
+    if (i==0) tensor[outputOffset+84]=loss.x;
+}

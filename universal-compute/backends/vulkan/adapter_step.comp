@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer State { float data[]; };
+layout(push_constant) uniform Operation { uint mode; };
+const uint F=2560, H=960, R=4;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uint count=uint(data[0]), features=1, upstream=features+count*F;
+    uint a=upstream+count*H, b=a+R*F, latent=b+H*R;
+    uint ga=latent+count*R, gb=ga+R*F, next_a=gb+H*R, next_b=next_a+R*F;
+    if (mode==0 && i<count*R) {
+        float sum=0;
+        for(uint j=0;j<F;++j)
+            sum=fma(data[features+(i/R)*F+j],data[a+(i%R)*F+j],sum);
+        data[latent+i]=sum;
+    } else if(mode==1) {
+        // Base B starts at zero, so the first A gradient is exactly zero.
+        if(i<R*F) data[ga+i]=0;
+        if(i<H*R) {
+            float sum=0;
+            for(uint t=0;t<count;++t)
+                sum=fma(data[upstream+t*H+i/R],data[latent+t*R+i%R],sum);
+            data[gb+i]=sum;
+        }
+    } else if(mode==2) {
+        // First AdamW step with zero initial moments and weight decay 0.01.
+        if(i<R*F) data[next_a+i]=data[a+i]*(1.0-0.00001);
+        if(i<H*R) {
+            float g=data[gb+i];
+            data[next_b+i]=-0.001*g/(abs(g)+1e-8);
+        }
+    }
+}

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""CriderGPT Universal Compute Engine 1.0 experimental operator CLI."""
+import argparse
+import fcntl
+import os
+from argparse import Namespace
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+from backends.providers import BACKENDS
+from benchmarks.reference import finite_difference, fixtures, loss, reference
+from hardware.linux import inventory
+from workers import queue
+
+ROOT = Path(__file__).resolve().parent
+WORKLOADS = ("language training", "image training", "AI inference", "distributed worker", "complete server", "diagnostics")
+
+
+def compare(expected, actual, tolerance):
+    if len(expected) != len(actual):
+        raise ValueError("Tensor length mismatch")
+    errors = [abs(x-y) for x,y in zip(expected,actual)]
+    if not all(math.isfinite(value) and value <= tolerance for value in errors):
+        raise ValueError(f"Numerical validation failed, max error {max(errors):.9g}")
+    return max(errors,default=0)
+
+
+def benchmark(args):
+    expected = reference()
+    numerical_gradient = finite_difference()
+    _, _, params, inputs = fixtures()
+    wall, device_times = [], []
+    for _ in range(args.repeat):
+        started = time.perf_counter_ns()
+        outputs, device = BACKENDS[args.backend](args)
+        wall.append((time.perf_counter_ns()-started)/1e6)
+        if "submit_and_wait_ms" in device:
+            device_times.append(device["submit_and_wait_ms"])
+        errors = {name:compare(values,outputs[name],1e-5) for name,values in expected.items()}
+        errors["finite_difference"] = compare(numerical_gradient, outputs["gradient"], 1e-5)
+        before, after = loss(params,inputs), loss(outputs["sgd"],inputs)
+        if not after < before or outputs["sgd"] == params:
+            raise ValueError("Optimizer did not lower the fixture loss")
+    return {"schema":1,"engine":"CriderGPT Universal Compute Engine 1.0","backend":args.backend,
+            "verified":True,"tested_at":datetime.now(timezone.utc).isoformat(),"hardware":inventory(),
+            "validated_fixture_operations":list(errors),"max_abs_error":errors,
+            "fixture_loss_before":before,"fixture_loss_after":after,
+            "median_wall_ms":statistics.median(wall),"median_gpu_submit_and_wait_ms":statistics.median(device_times) if device_times else None,
+            "parallel_workers":64 if args.backend=="vulkan" else None,
+            "stable_diffusion_training_verified":False,"andromeda_training_verified":False,
+            "model_inference_verified":False, **device}
+
+
+def installer(args):
+    profile = args.profile
+    if profile is None and sys.stdin.isatty():
+        for index, item in enumerate(WORKLOADS,1):
+            print(f"{index}. {item}",file=sys.stderr)
+        chosen=int(input("Profile number: "))
+        if not 1<=chosen<=len(WORKLOADS):
+            raise ValueError("Invalid profile")
+        profile=WORKLOADS[chosen-1]
+    elif profile is None:
+        raise ValueError("Specify --profile for a non-interactive run")
+    if args.backend != "vulkan":
+        return {"profile":profile,"backend":args.backend,"built":False,
+                "detail":"CPU reference is bundled" if args.backend=="cpu" else
+                "Provision a vendor-supported PyTorch environment separately and run the benchmark"}
+    if not args.build:
+        return {"profile":profile,"backend":"vulkan","built":False,
+                "detail":"Use --build with an isolated Vulkan headers and glslang toolchain"}
+    subprocess.run(["bash",str(ROOT/"backends/vulkan/build.sh"),str(args.toolchain),str(args.artifacts)],check=True,stdout=sys.stderr)
+    return {"profile":profile,"backend":"vulkan","built":True,"artifacts":str(args.artifacts)}
+
+
+def worker_once(state,artifacts,max_temperature):
+    state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (state/"worker.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        job=queue.claim(state)
+        if not job:
+            return {"state":"idle"}
+        args=Namespace(backend=job["backend"],device=job["device"],artifacts=artifacts,repeat=1)
+        try:
+            hardware=inventory()
+            cpu = [sample["celsius"] for sample in hardware["temperatures"]
+                   if sample["sensor"] in {"coretemp","k10temp","zenpower"} and sample["celsius"] is not None]
+            gpu = [sample["celsius"] for sample in hardware["temperatures"]
+                   if sample["sensor"] in {"amdgpu","nouveau","xe","i915"} and sample["celsius"] is not None]
+            if not cpu or (args.backend!="cpu" and not gpu) or max(cpu+gpu)>max_temperature:
+                raise RuntimeError("Benchmark deferred by local temperature admission")
+            result=benchmark(args)
+        except (ValueError,RuntimeError,OSError,subprocess.SubprocessError) as error:
+            result={"verified":False,"error":str(error)}
+            queue.complete(state,job["id"],"failed",result)
+        else:
+            queue.complete(state,job["id"],"passed",result)
+        return {"job":job["id"],**result}
+
+
+def main():
+    os.umask(0o077)
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--state", type=Path, default=Path.home()/".local/state/crider-compute")
+    commands=cli.add_subparsers(dest="action",required=True)
+    for command in ("detect","devices","doctor","status"):
+        commands.add_parser(command)
+    jobs=commands.add_parser("jobs")
+    jobs.add_argument("--enqueue",choices=sorted(BACKENDS))
+    jobs.add_argument("--device",type=int,default=0)
+    worker=commands.add_parser("worker")
+    worker.add_argument("operation",choices=("start",))
+    worker.add_argument("--artifacts",default=ROOT/"build/vulkan",type=Path)
+    worker.add_argument("--max-temperature",type=int,choices=range(40,81),default=75)
+    training=commands.add_parser("train")
+    training.add_argument("workload",choices=("image",))
+    training.add_argument("dataset",type=Path)
+    training.add_argument("run",type=Path)
+    training.add_argument("--scripts",required=True,type=Path)
+    training.add_argument("--config",type=Path)
+    training.add_argument("--engine",type=Path,default=ROOT.parent/"cridergpt-engine")
+    bench=commands.add_parser("benchmark")
+    bench.add_argument("--backend",choices=sorted(BACKENDS),default="cpu")
+    bench.add_argument("--artifacts",default=ROOT/"build/vulkan",type=Path)
+    bench.add_argument("--device",type=int,default=0)
+    bench.add_argument("--repeat",type=int,choices=range(1,11),default=3)
+    setup=commands.add_parser("install-backend")
+    setup.add_argument("--backend",choices=sorted(set(BACKENDS)|{"opencl"}),default="vulkan")
+    setup.add_argument("--profile",choices=WORKLOADS)
+    setup.add_argument("--build",action="store_true")
+    setup.add_argument("--toolchain",type=Path,default=Path("/"))
+    setup.add_argument("--artifacts",type=Path,default=ROOT/"build/vulkan")
+    args=cli.parse_args()
+    try:
+        if args.action=="benchmark":
+            if args.device<0:
+                raise ValueError("Device index must be nonnegative")
+            result=benchmark(args)
+        elif args.action=="jobs":
+            result={"queued":queue.submit(args.state,args.enqueue,args.device)} if args.enqueue else {"jobs":queue.list_jobs(args.state)}
+        elif args.action=="worker":
+            result=worker_once(args.state,args.artifacts,args.max_temperature)
+        elif args.action=="train":
+            runner=args.engine/"scripts/image_training/runner.py"
+            command=[sys.executable,"-B",str(runner),str(args.dataset),str(args.run),"--scripts",str(args.scripts)]
+            if args.config:
+                command.extend(["--config",str(args.config)])
+            plan=subprocess.run(command,capture_output=True,text=True,check=True,timeout=120)
+            result=json.loads(plan.stdout)
+        elif args.action=="install-backend":
+            result=installer(args)
+        else:
+            result=inventory()
+            result["backend_registry"]={name:{"adapter":"implemented","verified":"requires successful device benchmark"}
+                                        for name in BACKENDS}
+            result["backend_registry"]["opencl"]={"adapter":"unimplemented","verified":False}
+            result["production_dispatch_enabled"]=False
+            if args.action=="status" and (args.state/"jobs.sqlite3").exists():
+                result["measured_capabilities"]=queue.capabilities(args.state)
+        print(json.dumps(result,indent=2,allow_nan=False))
+        return 1 if args.action=="worker" and result.get("verified") is False else 0
+    except (ValueError,RuntimeError,OSError,subprocess.SubprocessError) as error:
+        print(json.dumps({"verified":False,"error":str(error)}))
+        return 1
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

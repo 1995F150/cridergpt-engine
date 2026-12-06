@@ -1,0 +1,11 @@
+# Visual development and model projects
+
+Existing windows-image-xpu/image_trial.py is a bounded SD1.5 CPU/XPU experiment: 384/512 square, 2–32 approved images, rank4 Q/V LoRA, fixed 5e-5 learning rate, 1–30 training steps, fixed seed, aspect-preserving padding, final adapter export. It is not the twelve-hour production trainer. Do not silently extend its limits or assume the server has this revision.
+
+Use paired baseline/candidate renders with identical prompts, seeds, dimensions, sampler, guidance and inference steps. Evaluate held-out cattle anatomy, photorealism, environment, color, lighting, prompt adherence, composition and unrelated retention. visual_quality.py rejects significant regressions given independent normalized scores; it does not generate scores. Preserve best checkpoint. Compare lower learning rates, adapter strengths, reviewed diverse replay, aspect buckets, rank and checkpoint intervals one variable at a time. Record dataset provenance, hashes, optimizer and RNG state. Do not recycle poor generated images as ground truth.
+
+Model project registry target: unique name/version, architecture config, tokenizer or VAE/text encoder, initialization from scratch or pinned base, training method, dataset manifest, backend, budgets, checkpoints, evaluation and release state. New weights from scratch require architecture-specific implementations and substantial data/compute. Hugging Face integration must pin revisions, verify licenses and hashes, disable remote code by default, prefer safetensors, and never publish private weights automatically.
+
+Backend target: CUDA on NVIDIA, XPU on Intel, Vulkan on AMD, CPU fallback only when authorized. Use existing vendor drivers, not unverified custom kernel drivers. Validate real forward/backward/optimizer and peak memory before enabling. 12GB RTX3060 is a candidate, not tested hardware.
+
+High-resolution pipeline target: base generation at architecture-appropriate resolution, optional licensed super-resolution, tiled refinement with overlap, final safety and visual evaluation. Distinguish native generation from upscaling. 4K output is not proof of native detail. Preserve existing workloads and production API. No live training, driver installation, model upload or deployment authorized by this patch.

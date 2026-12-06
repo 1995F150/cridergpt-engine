@@ -1,0 +1,17 @@
+{
+  "poll_seconds": 20,
+  "approved_release_only": true,
+  "isolated_staging": true,
+  "verify_signature": true,
+  "rebuild_changed_kernels": true,
+  "require_predeployment_tests": true,
+  "require_hardware_validation": true,
+  "preserve_checkpoints": true,
+  "preserve_configuration": true,
+  "require_safe_checkpoint": true,
+  "restart_affected_services_only": true,
+  "rollback_on_failure": true,
+  "automatic_driver_install": false,
+  "automatic_reboot": false,
+  "activation_enabled": false
+}

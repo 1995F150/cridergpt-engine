@@ -1,0 +1,29 @@
+{
+  "deployment": "hybrid",
+  "interfaces": [
+    "desktop",
+    "private_web"
+  ],
+  "training": {
+    "mode": "continuous",
+    "enabled": false,
+    "require_approved_dataset": true,
+    "maintenance_override": true
+  },
+  "promotion": {
+    "mode": "hybrid",
+    "automatic_minor_enabled": false,
+    "major_requires_operator": true,
+    "require_public_smoke": true,
+    "require_rollback": true
+  },
+  "updates": {
+    "poll_seconds": 20,
+    "automatic_deployment_enabled": false
+  },
+  "workers": {
+    "default_authorized": false,
+    "transport": "tailscale_authenticated",
+    "cpu_only_supported_target": true
+  }
+}

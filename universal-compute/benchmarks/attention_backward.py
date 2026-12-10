@@ -6,10 +6,12 @@ from pathlib import Path
 import torch
 
 
-def validate(capture):
+def validate(capture, expected_pci=(0x1002, 0x6fdf)):
     data = json.loads(capture.read_text())
-    if (data["pci_vendor_id"], data["pci_device_id"]) != (0x1002, 0x6fdf):
-        raise ValueError("Expected the RX 580 2048SP")
+    actual_pci = data["pci_vendor_id"], data["pci_device_id"]
+    if actual_pci != expected_pci:
+        raise ValueError(f"Expected PCI device {expected_pci[0]:04x}:{expected_pci[1]:04x}, "
+                         f"got {actual_pci[0]:04x}:{actual_pci[1]:04x}")
     torch.set_num_threads(1)
     values = torch.tensor(data["tensor"], dtype=torch.float64)
     q, k, v, upstream = values[:256].view(4, 8, 8).unbind()
@@ -35,4 +37,7 @@ def validate(capture):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
-    validate(parser.parse_args().capture)
+    parser.add_argument("--expected-pci", metavar=("VENDOR", "DEVICE"), nargs=2,
+                        type=lambda value: int(value, 16), default=(0x1002, 0x6fdf))
+    args = parser.parse_args()
+    validate(args.capture, tuple(args.expected_pci))

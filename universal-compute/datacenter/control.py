@@ -39,9 +39,10 @@ def database(path):
         db.close()
 
 def validate(spec):
-    if set(spec) != {"kind","backend","manifest_sha256"}:
+    if not isinstance(spec, dict) or set(spec) != {"kind","backend","manifest_sha256"}:
         raise ValueError("Unexpected job fields")
-    if spec["kind"] not in KINDS or spec["backend"] not in BACKENDS:
+    if (not isinstance(spec["kind"], str) or spec["kind"] not in KINDS
+            or not isinstance(spec["backend"], str) or spec["backend"] not in BACKENDS):
         raise ValueError("Unsupported job")
     digest = spec["manifest_sha256"]
     if not isinstance(digest,str) or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
@@ -60,11 +61,14 @@ def enable(path, ident, enabled):
         if db.execute("UPDATE schedules SET enabled=? WHERE id=?",(int(enabled),ident)).rowcount != 1:
             raise ValueError("Unknown schedule")
 
+def quarantine_expired(db, now):
+    # A disconnected worker may still be executing. Preserve its ownership.
+    db.execute("UPDATE jobs SET state='interrupted' WHERE state='running' AND expires<=?", (now,))
+
 def tick(path, now=None):
     now = int(time.time()) if now is None else now
     with database(path) as db:
-        # Expired work is quarantined, never blindly repeated.
-        db.execute("UPDATE jobs SET state='interrupted' WHERE state='running' AND expires<=?",(now,))
+        quarantine_expired(db, now)
         count=0
         for row in db.execute("SELECT * FROM schedules WHERE enabled=1 AND next_at<=?",(now,)).fetchall():
             if db.execute("SELECT 1 FROM jobs WHERE schedule_id=? AND state IN ('queued','running','interrupted')",(row["id"],)).fetchone():
@@ -97,7 +101,9 @@ def claim(path, worker, now=None):
         w=db.execute("SELECT * FROM workers WHERE id=? AND enabled=1",(worker,)).fetchone()
         if not w:
             raise PermissionError("Worker not authorized")
-        if db.execute("SELECT 1 FROM jobs WHERE worker=? AND state='running'",(worker,)).fetchone():
+        quarantine_expired(db, now)
+        if db.execute("SELECT 1 FROM jobs WHERE worker=? AND state IN ('running', 'interrupted')",
+                      (worker,)).fetchone():
             return None
         for row in db.execute("SELECT jobs.* FROM jobs JOIN schedules ON schedules.id=jobs.schedule_id WHERE jobs.state='queued' AND schedules.enabled=1 ORDER BY due,id"):
             if json.loads(row["spec"])["backend"] not in json.loads(w["backends"]):

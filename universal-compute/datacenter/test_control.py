@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import control
+from operator_cli import status, submit
 
 class LedgerTest(unittest.TestCase):
     def test_schedule_and_revocation(self):
@@ -23,6 +24,23 @@ class LedgerTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 control.finish(p,"pc",j["id"],j["lease"],True,{},102)
             self.assertEqual(control.tick(p,160),0)
+
+    def test_expired_claim_is_quarantined_without_blocking_other_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "jobs.db"
+            spec = {"kind": "train", "backend": "cpu", "manifest_sha256": "a" * 64}
+            first = submit(path, spec)
+            for worker in ("pc", "server"):
+                control.register(path, worker, ["cpu"])
+                control.authorize(path, worker, True)
+            job = control.claim(path, "pc", 100)
+            self.assertEqual(job["id"], first["id"])
+            second = submit(path, spec)
+            self.assertIsNone(control.claim(path, "pc", 400))
+            self.assertEqual(status(path, job["id"])[0]["state"], "interrupted")
+            self.assertEqual(control.claim(path, "server", 400)["id"], second["id"])
+            with self.assertRaises(PermissionError):
+                control.heartbeat(path, "pc", job["id"], job["lease"], 401)
 
     def test_report_and_next_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
